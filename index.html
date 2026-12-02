@@ -214,7 +214,7 @@ function showTab(id){document.querySelectorAll('.section').forEach(s=>s.classLis
 async function refresh(){const cfg=await db.from('app_settings').select('seller_commission_percent').limit(1).maybeSingle();if(!cfg.error&&cfg.data)commissionPercent=Number(cfg.data.seller_commission_percent??5);await loadProducts();await loadDash();if(role==='seller')await loadSellerSales();if(role==='owner'){await loadCash();await loadExpenses()}}
 async function loadIPV(){
  if(role!=='owner')return;
- const rows=$('ipvRows');rows.innerHTML='<tr><td colspan="6">Cargando datos reales...</td></tr>';
+ const rows=$('ipvRows');rows.innerHTML='<tr><td colspan="6">Cargando datos diarios reales...</td></tr>';
  try{
   const periods=checkError(await db.from('accounting_periods').select('id,period_no,started_at,closed_at,status').order('period_no',{ascending:false}))||[];
   const active=periods.find(p=>p.status==='active');
@@ -226,35 +226,44 @@ async function loadIPV(){
    select.onchange=()=>loadIPV();
   }
   const period=periods.find(p=>p.id===select.value)||active||periods[0];
-  const end=period.closed_at||new Date().toISOString();
-  const [movementsResult,postMovementsResult,salesResult]=await Promise.all([
-   db.from('stock_movements').select('product_id,movement_type,quantity,created_at').gte('created_at',period.started_at).lte('created_at',end).order('created_at',{ascending:true}).limit(5000),
-   db.from('stock_movements').select('product_id,quantity,created_at').gt('created_at',end).order('created_at',{ascending:true}).limit(5000),
-   db.from('sales').select('id,total,status,sold_at').eq('status','completed').gte('sold_at',period.started_at).lte('sold_at',end).order('sold_at',{ascending:true}).limit(2000)
+  // El IPV presenta un corte diario: hoy para el ciclo activo y el día de cierre
+  // cuando se consulta un ciclo histórico. Las entradas anteriores pasan al inicio.
+  const reference=period.status==='active'?new Date():new Date(period.closed_at||period.started_at);
+  const dayStart=new Date(reference.getFullYear(),reference.getMonth(),reference.getDate());
+  const dayEnd=new Date(reference.getFullYear(),reference.getMonth(),reference.getDate()+1);
+  const dayStartISO=dayStart.toISOString(),dayEndISO=dayEnd.toISOString();
+  const [dayMovementsResult,laterMovementsResult,salesResult]=await Promise.all([
+   db.from('stock_movements').select('product_id,movement_type,quantity,created_at').gte('created_at',dayStartISO).lt('created_at',dayEndISO).order('created_at',{ascending:true}).limit(5000),
+   db.from('stock_movements').select('product_id,quantity,created_at').gte('created_at',dayEndISO).order('created_at',{ascending:true}).limit(5000),
+   db.from('sales').select('id,total,status,sold_at').eq('status','completed').gte('sold_at',dayStartISO).lt('sold_at',dayEndISO).order('sold_at',{ascending:true}).limit(2000)
   ]);
-  if(movementsResult.error)throw movementsResult.error;if(postMovementsResult.error)throw postMovementsResult.error;if(salesResult.error)throw salesResult.error;
-  const movements=movementsResult.data||[],postMovements=postMovementsResult.data||[],sales=salesResult.data||[];
+  if(dayMovementsResult.error)throw dayMovementsResult.error;
+  if(laterMovementsResult.error)throw laterMovementsResult.error;
+  if(salesResult.error)throw salesResult.error;
+  const dayMovements=dayMovementsResult.data||[],laterMovements=laterMovementsResult.data||[],sales=salesResult.data||[];
   const productRows=products.map(p=>{
-   const pm=movements.filter(m=>m.product_id===p.id);
+   const pm=dayMovements.filter(m=>m.product_id===p.id);
    const deliveries=pm.filter(m=>m.movement_type==='delivery').reduce((a,m)=>a+Number(m.quantity||0),0);
    const sold=pm.filter(m=>m.movement_type==='sale').reduce((a,m)=>a+Math.abs(Number(m.quantity||0)),0);
-   const net=pm.reduce((a,m)=>a+Number(m.quantity||0),0);
-   const laterNet=postMovements.filter(m=>m.product_id===p.id).reduce((a,m)=>a+Number(m.quantity||0),0);
-   const final=Number(p.stock_qty)-laterNet;
-   const opening=Math.max(0,final-net);
+   const dayNet=pm.reduce((a,m)=>a+Number(m.quantity||0),0);
+   const laterNet=laterMovements.filter(m=>m.product_id===p.id).reduce((a,m)=>a+Number(m.quantity||0),0);
+   // Reconstruye la existencia al comenzar el día desde el stock real actual,
+   // descontando todos los movimientos de ese día y los posteriores.
+   const opening=Math.max(0,Number(p.stock_qty||0)-laterNet-dayNet);
    const available=opening+deliveries;
-   const adjustments=pm.filter(m=>m.movement_type==='adjustment').reduce((a,m)=>a+Number(m.quantity||0),0);
+   const final=opening+dayNet;
+   const adjustments=pm.filter(m=>!['initial','delivery','sale','return'].includes(m.movement_type)).reduce((a,m)=>a+Number(m.quantity||0),0);
    return {name:p.name,unit:p.unit||'unidades',opening,deliveries,available,sold,final,adjustments};
   });
   rows.innerHTML=productRows.map(p=>'<tr><td><strong>'+esc(p.name)+'</strong><br><small>'+esc(p.unit)+'</small></td><td>'+money(p.opening)+'</td><td>'+money(p.deliveries)+'</td><td>'+money(p.available)+'</td><td>'+money(p.sold)+'</td><td><span class="ipv-final '+(p.final<=0?'ipv-zero':'')+'">'+money(p.final)+'</span></td></tr>').join('')||'<tr><td colspan="6" class="empty">No hay productos activos.</td></tr>';
   const finalTotal=productRows.reduce((a,p)=>a+p.final,0);
   const totalSales=sales.reduce((a,s)=>a+Number(s.total||0),0);
-  $('ipvStats').innerHTML='<div class="ipv-stat ipv-blue"><small>📦 Productos activos</small><strong>'+products.length+'</strong></div><div class="ipv-stat ipv-green"><small>🛒 Ventas del período</small><strong>'+sales.length+'</strong></div><div class="ipv-stat ipv-purple"><small>📈 Total vendido</small><strong>'+money(totalSales)+' CUP</strong></div><div class="ipv-stat ipv-gold"><small>📦 Existencia final</small><strong>'+money(finalTotal)+'</strong></div>';
+  $('ipvStats').innerHTML='<div class="ipv-stat ipv-blue"><small>📦 Productos activos</small><strong>'+products.length+'</strong></div><div class="ipv-stat ipv-green"><small>🛒 Ventas del día</small><strong>'+sales.length+'</strong></div><div class="ipv-stat ipv-purple"><small>📈 Total vendido hoy</small><strong>'+money(totalSales)+' CUP</strong></div><div class="ipv-stat ipv-gold"><small>📦 Existencia final</small><strong>'+money(finalTotal)+'</strong></div>';
   const adjusted=productRows.filter(p=>Math.abs(p.adjustments)>0.0001);
-  $('ipvNote').textContent='Cálculo: Inicio + Entrada = Disponible; Venta muestra las salidas por ventas; Final refleja la existencia real actual del producto. '+(adjusted.length?'Hay ajustes registrados en este período; por eso el Final puede diferir de Disponible menos Venta.':'Los movimientos de ajuste, si existieran, quedan reflejados en la existencia final real.')+' No se modifica ningún registro.';
+  $('ipvNote').textContent='IPV diario · '+dayStart.toLocaleDateString('es-ES')+'. Inicio = existencia al comenzar el día; Entrada = solo mercancía recibida hoy; Disponible = Inicio + Entrada; Venta = unidades vendidas hoy; Final = existencia al terminar el día. Mañana el Final de hoy pasa automáticamente a Inicio y Entrada vuelve a cero. '+(adjusted.length?'Los ajustes y otros movimientos del día también se reflejan en Final.':'')+' No se modifica ningún registro.';
   const max=Math.max(1,...productRows.map(p=>p.final));
   $('ipvChart').innerHTML='<strong>Existencia final por producto</strong>'+productRows.map(p=>'<div class="ipv-bar-row"><span>'+esc(p.name)+'</span><div class="ipv-bar-track"><div class="ipv-bar" style="width:'+Math.max(0,Math.min(100,p.final/max*100))+'%"></div></div><b>'+money(p.final)+'</b></div>').join('');
-  $('ipvUpdated').textContent='Datos consultados: '+new Date().toLocaleString('es-ES');
+  $('ipvUpdated').textContent='Corte diario: '+dayStart.toLocaleDateString('es-ES')+' · Consultado: '+new Date().toLocaleString('es-ES');
  }catch(e){rows.innerHTML='<tr><td colspan="6" class="bad">No se pudo cargar el IPV: '+esc(e.message)+'</td></tr>';msg('No se pudo cargar el IPV: '+e.message,true)}
 }
 $('ipvRefresh').onclick=()=>loadIPV();
