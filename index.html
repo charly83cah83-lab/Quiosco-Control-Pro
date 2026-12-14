@@ -576,7 +576,7 @@ function initCalculator(){
  calcRenderProducts();calcRenderResults();
 }
 
-$('login').onclick=async()=>{try{$('authmsg').textContent='';const {data,error}=await db.auth.signInWithPassword({email:$('email').value.trim(),password:$('password').value});if(error)throw error;await enter(data.user)}catch(e){$('authmsg').textContent=e.message}};
+$('login').onclick=async()=>{try{$('authmsg').textContent='';const email=$('email').value.trim();const password=$('password').value;if(!email){$('authmsg').textContent='Escribe el correo electrónico de tu cuenta.';$('email').focus();return}if(!$('email').checkValidity()){$('authmsg').textContent='Revisa el formato del correo electrónico.';$('email').focus();return}if(!password){$('authmsg').textContent='Escribe tu contraseña.';$('password').focus();return}const {data,error}=await db.auth.signInWithPassword({email,password});if(error)throw error;await enter(data.user)}catch(e){$('authmsg').textContent=e.message}};
 $('signup').onclick=async()=>{try{$('authmsg').textContent='';const {data,error}=await db.auth.signUp({email:$('email').value.trim(),password:$('password').value,options:{emailRedirectTo:location.origin+location.pathname}});if(error)throw error;$('authmsg').textContent='Cuenta creada. Revisa tu correo y confirma la dirección antes de iniciar sesión.'}catch(e){$('authmsg').textContent=e.message}};
 $('logout').onclick=async()=>{await db.auth.signOut();location.reload()};
 $('edate').value=new Date().toISOString().slice(0,10);
